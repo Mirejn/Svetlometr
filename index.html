@@ -36,6 +36,7 @@ td,th{padding:5px 4px;text-align:center;border-bottom:1px solid rgba(128,128,128
 <div class="view">
   <video id="v" playsinline muted autoplay></video>
   <video id="blur" playsinline muted autoplay></video>
+  <img id="snap" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:none">
   <div id="msg"><div>Namiř kameru na scénu a zadej parametry foťáku.</div><button id="start">Zapnout kameru</button></div>
   <div class="badge" id="badge">—</div>
 </div>
@@ -53,6 +54,7 @@ td,th{padding:5px 4px;text-align:center;border-bottom:1px solid rgba(128,128,128
 <div class="card">
   <b>Světlo scény: <span id="ev">—</span></b>
   <div class="mut" id="src"></div>
+  <div class="row" style="margin-top:6px;align-items:center"><button id="meas">Změřit ze snímku</button><button id="pick">Vyfotit (Firefox)</button><input type="file" id="file" accept="image/*" capture="environment" hidden><label style="margin:0;display:flex;gap:6px;align-items:center"><input type="checkbox" id="auto"> průběžně</label></div>
   <div id="manual" style="display:none">
     <label>Ruční EV (ISO 100) – kamera nevydala expozici</label>
     <input type="range" id="evm" min="0" max="18" step="0.5" value="12">
@@ -100,16 +102,75 @@ $('start').onclick=async()=>{
   }catch(e){$('msg').querySelector('div').textContent='Kameru se nepodařilo zapnout: '+e.name+'. Povol přístup ke kameře, případně otevři stránku přímo v Chromu.'}
 };
 
+let ph=null,perr='';
+function exif(buf){
+  const d=new DataView(buf);if(d.getUint16(0)!==0xFFD8)return null;
+  let o=2;
+  while(o<d.byteLength-4){
+    const m=d.getUint16(o),l=d.getUint16(o+2);
+    if(m===0xFFE1&&d.getUint32(o+4)===0x45786966)return tiff(d,o+10);
+    if((m&0xFF00)!==0xFF00)break;
+    o+=2+l;
+  }
+  return null;
+}
+function tiff(d,b){
+  const le=d.getUint16(b)===0x4949;
+  const u16=o=>d.getUint16(o,le),u32=o=>d.getUint32(o,le),out={};
+  function ifd(p,deep){
+    const n=u16(p);
+    for(let i=0;i<n;i++){
+      const e=p+2+i*12,tag=u16(e),type=u16(e+2),vo=u32(e+8)+b;let v=null;
+      if(type===5)v=u32(vo)/u32(vo+4);
+      else if(type===10)v=d.getInt32(vo,le)/d.getInt32(vo+4,le);
+      else if(type===3)v=u16(e+8);
+      else if(type===4)v=u32(e+8);
+      if(tag===0x8769&&deep)ifd(u32(e+8)+b,false);else out[tag]=v;
+    }
+  }
+  ifd(u32(b+4)+b,true);
+  return out;
+}
+async function measure(){
+  if(!track){perr='nejdřív zapni kameru';return}
+  if(!window.ImageCapture){perr='tento prohlížeč měření ze snímku nepodporuje, zkus Chrome';return}
+  try{
+    const blob=await new ImageCapture(track).takePhoto();
+    const x=exif(await blob.arrayBuffer());
+    const t=x&&x[0x829A],N=x&&x[0x829D],iso=x&&x[0x8827];
+    if(!t||!N||!iso){perr='snímek neobsahuje EXIF údaje';return}
+    perr='';$('nph').value=N.toFixed(1);
+    ph={ev:Math.log2(N*N/t)-Math.log2(iso/100),txt:'Ze snímku: '+fmtT(t)+', ISO '+iso+', f/'+N.toFixed(1)};
+    upd();
+  }catch(e){perr='měření selhalo ('+e.name+')'}
+}
+$('meas').onclick=measure;
+$('pick').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const x=exif(await f.arrayBuffer());
+    const t=x&&x[0x829A],N=x&&x[0x829D],iso=x&&x[0x8827];
+    if(!t||!N||!iso){perr='fotka neobsahuje EXIF údaje';return}
+    perr='';$('nph').value=N.toFixed(1);
+    ph={ev:Math.log2(N*N/t)-Math.log2(iso/100),txt:'Z fotky: '+fmtT(t)+', ISO '+iso+', f/'+N.toFixed(1)};
+    const s=$('snap');s.src=URL.createObjectURL(f);s.style.display='block';$('msg').style.display='none';
+    upd();
+  }catch(err){perr='čtení fotky selhalo'}
+};
+let at=null;$('auto').onchange=e=>{clearInterval(at);if(e.target.checked){measure();at=setInterval(measure,2500)}};
 function sceneEV(){
   const c=parseFloat($('corr').value)||0,N=parseFloat($('nph').value)||1.8;
   let ev=null;
-  if(track){
+  if(ph){ev=ph.ev;$('src').textContent=ph.txt}
+  else if(track){
     try{const s=track.getSettings();
       if(s.exposureTime&&s.iso){const tt=s.exposureTime*1e-4;ev=Math.log2(N*N/tt)-Math.log2(s.iso/100);$('src').textContent='Naměřeno z kamery: '+fmtT(tt)+', ISO '+s.iso+' (f/'+N+')'}
     }catch(e){}
   }
   if(ev===null){$('manual').style.display='block';ev=parseFloat($('evm').value);$('src').textContent=track?'Expozice kamery není dostupná, použij ruční EV.':'Kamera není zapnutá, použij ruční EV.'}
   else $('manual').style.display='none';
+  if(perr)$('src').textContent+=' ('+perr+')';
   return ev+c;
 }
 
@@ -123,7 +184,7 @@ function upd(){
   if(Math.abs(d)<0.35){b.textContent='✔ Správná expozice';b.style.color='#4ade80'}
   else{b.textContent=(d>0?'Přeexponováno +':'Podexponováno ')+d.toFixed(1)+' EV';b.style.color=d>0?'#fbbf24':'#f87171'}
   const br=Math.min(4,Math.max(0.12,Math.pow(2,d)));
-  $('v').style.filter=$('blur').style.filter='brightness('+br+')';
+  $('v').style.filter=$('blur').style.filter=$('snap').style.filter='brightness('+br+')';
   const px=Math.max(0,16*2/st.f-1);
   $('blur').style.filter='brightness('+br+') blur('+px.toFixed(1)+'px)';
   const foc=parseFloat($('foc').value)||50,w=[];
